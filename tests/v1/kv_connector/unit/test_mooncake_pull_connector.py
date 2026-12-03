@@ -782,22 +782,7 @@ async def test_pull_reads_and_reuses_a_validated_layout(pair):
     pair.read({"d-req-4": ("xfer-4", [[14]])})
     assert await wait_for(lambda: fetch_recved(decoder)) == {"d-req-4"}
     assert pair.decoder_kv[14].tolist() == [7] * pair.decoder_block_bytes
-
-    # Re-registering decoder KV caches drops stale consumer pointers.
-    new_decoder_kv = make_kv_tensor(32, pair.decoder_block_bytes)
-    decoder.register_kv_caches({LAYER: new_decoder_kv})
-    assert worker_addr not in decoder._peer_layouts
-    pair.ready("xfer-5", "p-req-5", [[7]])
-    pair.read({"d-req-5": ("xfer-5", [[15]])})
-    assert await wait_for(lambda: fetch_recved(decoder)) == {"d-req-5"}
-    assert new_decoder_kv[15].tolist() == [8] * pair.decoder_block_bytes
-    assert [request.want_regions for request in seen] == [
-        True,
-        False,
-        False,
-        True,
-        True,
-    ]
+    assert [request.want_regions for request in seen] == [True, False, False, True]
 
 
 @pytest.mark.asyncio

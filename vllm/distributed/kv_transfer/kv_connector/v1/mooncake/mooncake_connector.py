@@ -864,24 +864,15 @@ def plan_transfer_descriptors(
             pair = runs.get(group_key)
             if pair is None:
                 if groups_match:
-                    shared_group_ids = (
-                        src_region.shared_group_ids or dst_region.shared_group_ids
-                    )
-                    if (
-                        src_region.group_index == _SHARED_REGION_GROUP_ID
-                        and not shared_group_ids
-                    ):
-                        error = "Shared packed region is missing its group ids"
-                        break
                     src_ids = _block_ids_for_region(
                         src_groups,
                         src_region.group_index,
-                        shared_group_ids,
+                        src_region.shared_group_ids,
                     )
                     dst_ids = _block_ids_for_region(
                         dst_groups,
                         dst_region.group_index,
-                        shared_group_ids,
+                        src_region.shared_group_ids,
                     )
                 else:
                     src_ids, dst_ids, error = _region_mapped_pair(
@@ -2520,7 +2511,6 @@ class MooncakeConnectorWorker:
             self.pp_size != 1
             or meta.remote_pp_size != 1
             or self._physical_blocks_per_logical_kv_block != 1
-            or meta.physical_blocks_per_logical != 1
             or not self.use_mla
         ):
             return "Region-mapped imports require PP1 and unsplit MLA pages"
@@ -3547,24 +3537,11 @@ class MooncakeConnectorWorker:
             return finish([], [], head_err)
         # Hetero TP indexes kv_block_len as one head-sharded payload. A merged
         # multi-layer span would land that offset on the wrong layer.
-        # Coalesce only when head sharding matches on both sides (or for
-        # MLA/Mamba, when tp_ratio == 1 or the producer cache is replicated).
+        # Replicated KV keeps that offset at 0. MLA is replicated in practice;
+        # gating on use_mla alone would promote and then fail the length check
+        # for a non-replicated MLA rank with tp_ratio != 1.
         tp_ratio = _get_tp_ratio(self.tp_size, meta.remote_tp_size)
-        transfer_topo = getattr(self, "transfer_topo", None)
-        total_num_kv_heads = (
-            None
-            if self.use_mla
-            or self.kv_cache_config.has_mamba_layers
-            or transfer_topo is None
-            else transfer_topo.total_num_kv_heads
-        )
-        can_coalesce = (
-            min(self.tp_size, total_num_kv_heads)
-            == min(meta.remote_tp_size, total_num_kv_heads)
-            if total_num_kv_heads is not None
-            else (tp_ratio == 1 or producer_replicated)
-        )
-        if groups_match and can_coalesce:
+        if groups_match and (tp_ratio == 1 or producer_replicated):
             covered_both_sides = len(local_regions) == len(pre_align_local) and len(
                 remote_regions
             ) == len(pre_align_remote)

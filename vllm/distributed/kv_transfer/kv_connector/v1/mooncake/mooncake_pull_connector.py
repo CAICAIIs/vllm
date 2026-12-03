@@ -10,7 +10,6 @@ envelope.
 import asyncio
 import contextlib
 import time
-from collections import OrderedDict
 from collections.abc import Collection, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -27,7 +26,6 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
-    _MAX_PEER_LAYOUTS,
     _PULL_HEARTBEAT_IVL_MS,
     _PULL_HEARTBEAT_TIMEOUT_MS,
     MooncakeBaseConnector,
@@ -44,7 +42,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     TransferRequest,
     _compute_sender_transfer_plan,
     _lost_peer_monitor,
-    _pp_mismatch_hides_packed_layers,
     _recv_unless_lost,
     _validate_asymmetric_region_lengths,
     plan_transfer_descriptors,
@@ -61,8 +58,6 @@ from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_socket
 
 if TYPE_CHECKING:
-    import torch
-
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
@@ -131,7 +126,6 @@ class _PeerLayout(NamedTuple):
     """One prefiller's validated layout, reusable across waves and batches."""
 
     layout_id: int
-    local_layout_id: int
     consumer_regions: list[TransferRegion]
     producer_regions: list[TransferRegion]
 
@@ -202,7 +196,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self._local_regions_cache: tuple[list[TransferRegion], str | None] | None = None
 
         # Decoder side: peer worker address -> the layout it reported once.
-        self._peer_layouts: OrderedDict[str, _PeerLayout] = OrderedDict()
+        self._peer_layouts: dict[str, _PeerLayout] = {}
 
         if self.is_kv_producer:
             return
@@ -214,13 +208,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             thread_name_prefix="vllm-mooncake-reader",
             initializer=self._bind_sender_thread_device,
         )
-
-    def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]) -> None:
-        """Drop cached peer layouts whose consumer pointers belong to old caches."""
-        self._peer_layouts.clear()
-        self._local_regions_layout_id = -1
-        self._local_regions_cache = None
-        super().register_kv_caches(kv_caches)
 
     def shutdown(self):
         if not self.is_kv_producer:
@@ -375,19 +362,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         request: MooncakePullRequest,
     ) -> None:
         readers_key: ReaderKey = (request.engine_id, request.tp_rank, request.pp_rank)
-
-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(request.tp_size)
-        if request.tp_rank not in remote_tp_ranks:
-            msg = (
-                f"This D tp_rank {request.tp_rank} is not paired with P tp_rank "
-                f"{self.tp_rank}; expected one of {remote_tp_ranks}."
-            )
-            logger.error(msg)
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR, err_msg=msg
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
 
         # Handing out block ids lets the reader slice this worker's cache by KV
         # head, so the reader's TP degree has to be a layout this cache can
@@ -602,12 +576,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         for pull_meta in pull_metas.values():
             self._finish_reader_task(pull_meta)
 
-    def _cache_peer_layout(self, worker_addr: str, layout: _PeerLayout) -> None:
-        self._peer_layouts[worker_addr] = layout
-        self._peer_layouts.move_to_end(worker_addr)
-        while len(self._peer_layouts) > _MAX_PEER_LAYOUTS:
-            self._peer_layouts.popitem(last=False)
-
     async def _read_from_peer(
         self,
         worker_addr: str,
@@ -621,12 +589,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         settled_reqs = {req_id for req_id, needs in needs_data.items() if not needs}
         completed_reqs = set(settled_reqs)
         pinned_layout = self._peer_layouts.get(worker_addr)
-        if pinned_layout is not None:
-            if pinned_layout.local_layout_id != self._kv_layout_id:
-                self._peer_layouts.pop(worker_addr, None)
-                pinned_layout = None
-            else:
-                self._peer_layouts.move_to_end(worker_addr)
         request = MooncakePullRequest(
             engine_id=self.engine_id,
             tp_rank=self.tp_rank,
@@ -806,11 +768,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 f"producer worker {worker_addr} answered without its KV layout",
             )
 
-        layout = pinned_layout
-        if layout is None:
-            cached = self._peer_layouts.get(worker_addr)
-            if cached is not None and cached.local_layout_id == self._kv_layout_id:
-                layout = cached
+        layout = pinned_layout or self._peer_layouts.get(worker_addr)
         if layout is None:
             if not meta.kv_caches_base_addr:
                 return (
@@ -824,13 +782,8 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             layout_err, consumer_regions, producer_regions = self._prepare_layout(meta)
             if layout_err is not None:
                 return None, None, layout_err
-            layout = _PeerLayout(
-                meta.layout_id,
-                self._kv_layout_id,
-                consumer_regions,
-                producer_regions,
-            )
-            self._cache_peer_layout(worker_addr, layout)
+            layout = _PeerLayout(meta.layout_id, consumer_regions, producer_regions)
+            self._peer_layouts[worker_addr] = layout
         elif layout.layout_id != meta.layout_id:
             # Drop the stale layout so the recomputed request asks for the new
             # one instead of failing the same way again.
@@ -841,16 +794,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 (
                     f"producer worker {worker_addr} changed its KV layout "
                     f"({layout.layout_id} -> {meta.layout_id}); it restarted and "
-                    "the KV of this request must be recomputed"
-                ),
-            )
-        elif layout.local_layout_id != self._kv_layout_id:
-            self._peer_layouts.pop(worker_addr, None)
-            return (
-                None,
-                None,
-                (
-                    f"local KV layout changed while reading from {worker_addr}; "
                     "the KV of this request must be recomputed"
                 ),
             )
@@ -1029,37 +972,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self, meta: MooncakeXferMetadata
     ) -> tuple[str | None, list[TransferRegion], list[TransferRegion]]:
         """Prepare this peer's regions and say why they cannot describe a read."""
-        if (
-            meta.physical_blocks_per_logical < 1
-            or meta.physical_blocks_per_logical
-            != self._physical_blocks_per_logical_kv_block
-        ):
-            return (
-                (
-                    "Mooncake pull requires matching physical_blocks_per_logical "
-                    f"(producer={meta.physical_blocks_per_logical}, "
-                    f"consumer={self._physical_blocks_per_logical_kv_block})."
-                ),
-                [],
-                [],
-            )
-        if _pp_mismatch_hides_packed_layers(
-            self.pp_size,
-            meta.remote_pp_size,
-            local_has_opaque_row=bool(self.opaque_packed_storages),
-            remote_row_offsets=meta.registered_row_offsets,
-            remote_kv_block_lens=meta.kv_block_lens,
-            remote_block_lens=meta.block_lens,
-        ):
-            return (
-                (
-                    "Mooncake non-page-contiguous packed regions keep only the "
-                    "first layer name, so they cannot be aligned across PP sizes "
-                    f"{self.pp_size} and {meta.remote_pp_size}."
-                ),
-                [],
-                [],
-            )
         consumer_regions, producer_regions, prepare_err = (
             self._prepare_transfer_regions(meta, is_pull=True)
         )
@@ -1135,8 +1047,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         The socket opens on the first report, so a read that finishes early
         sends nothing.
         """
-        lease_timeout = self._read_lease_timeout()
-        interval = min(max(lease_timeout / 3, 0.05), lease_timeout / 2)
+        interval = max(self._read_lease_timeout() / 3, 0.5)
         sock: zmq.asyncio.Socket | None = None
         try:
             while not read_over.is_set():
