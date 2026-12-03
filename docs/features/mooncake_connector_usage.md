@@ -67,7 +67,9 @@ vllm serve Qwen/Qwen2.5-7B-Instruct --port 8020 --kv-transfer-config '{"kv_conne
 The decoder issues the reads at its own scheduling pace and releases the
 prefiller's blocks as each read finishes, so the prefiller holds KV only until
 its readers report in. A prefiller also releases the blocks of a request that no
-reader takes within `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
+reader takes within `kv_lease_duration` (or `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`
+when `kv_lease_duration` is unset), and communicates its read-lease timeout to
+readers so renewals keep pace with the prefiller's expiry window.
 
 The decoder validates the prefiller's registered layout before the first read:
 region lengths, group layout and TP ratio must describe a cache this decoder can

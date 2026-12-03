@@ -130,8 +130,10 @@ class FakeCopyEngine:
         started = threading.Event()
         started.set()
         self.read_started.append(started)
-        if index < len(self.read_gates) and self.read_gates[index] is not None:
-            self.read_gates[index].wait()
+        if index < len(self.read_gates):
+            gate = self.read_gates[index]
+            if gate is not None:
+                gate.wait()
         if self.fail_reads:
             self.fail_reads -= 1
             return -1
@@ -242,7 +244,7 @@ def make_worker(
             vllm_config, KVConnectorRole.WORKER, kv_cache_config
         )
     worker = connector.connector_worker
-    assert worker is not None
+    assert isinstance(worker, MooncakePullConnectorWorker)
     return worker
 
 
@@ -267,11 +269,17 @@ async def wait_for(predicate, timeout: float = 10.0):
 
 
 async def fetch_recved(worker: MooncakePullConnectorWorker) -> set[str]:
-    return await run_on(worker.receiver_loop, worker.fetch_finished_recving_reqs())
+    _, recved = worker.get_finished()
+    return recved or set()
 
 
 async def fetch_sent(worker: MooncakePullConnectorWorker) -> set[str]:
-    return await run_on(worker.sender_loop, worker.fetch_finished_sending_reqs())
+    async def _expire_and_fetch() -> set[str]:
+        worker._expire_sends()
+        sent, _ = worker.get_finished()
+        return sent or set()
+
+    return await run_on(worker.sender_loop, _expire_and_fetch())
 
 
 async def wait_read_start(engine: FakeCopyEngine, index: int) -> None:
@@ -412,7 +420,7 @@ class Pair:
 
     @property
     def engine(self) -> FakeCopyEngine:
-        return self.decoder.transfer_backend.engine
+        return self.decoder.transfer_backend.engine  # type: ignore[attr-defined]
 
     def fill(self, start: int = 0, stop: int = 8) -> None:
         for block_id in range(start, stop):
@@ -489,6 +497,7 @@ def pair_factory(
         block_size=decoder_block_size,
     )
     if num_producers > 1:
+        assert producer_config.kv_transfer_config is not None
         producer_config.kv_transfer_config.engine_id = "p-engine"
 
     producer_cache_config = make_kv_cache_config(
@@ -531,7 +540,7 @@ def pair_factory(
     finally:
         # A failing test may leave a read parked on its gate; release it so the
         # reader thread can exit instead of keeping the process alive.
-        for gate in decoder.transfer_backend.engine.read_gates:
+        for gate in decoder.transfer_backend.engine.read_gates:  # type: ignore[attr-defined]
             if gate is not None:
                 gate.set()
         with patch_pull_worker_dependencies():
@@ -773,7 +782,22 @@ async def test_pull_reads_and_reuses_a_validated_layout(pair):
     pair.read({"d-req-4": ("xfer-4", [[14]])})
     assert await wait_for(lambda: fetch_recved(decoder)) == {"d-req-4"}
     assert pair.decoder_kv[14].tolist() == [7] * pair.decoder_block_bytes
-    assert [request.want_regions for request in seen] == [True, False, False, True]
+
+    # Re-registering decoder KV caches drops stale consumer pointers.
+    new_decoder_kv = make_kv_tensor(32, pair.decoder_block_bytes)
+    decoder.register_kv_caches({LAYER: new_decoder_kv})
+    assert worker_addr not in decoder._peer_layouts
+    pair.ready("xfer-5", "p-req-5", [[7]])
+    pair.read({"d-req-5": ("xfer-5", [[15]])})
+    assert await wait_for(lambda: fetch_recved(decoder)) == {"d-req-5"}
+    assert new_decoder_kv[15].tolist() == [8] * pair.decoder_block_bytes
+    assert [request.want_regions for request in seen] == [
+        True,
+        False,
+        False,
+        True,
+        True,
+    ]
 
 
 @pytest.mark.asyncio
@@ -798,6 +822,25 @@ async def test_pull_releases_the_producer_on_a_local_prefix_hit(pair):
     assert await wait_for(lambda: fetch_sent(producer)) == {"p-req-hit"}
     assert "xfer-hit" not in producer.reqs_need_send
     assert pair.decoder_kv[2].sum().item() == 0
+
+    # A full hit arriving while prefill is still running (p_req_id set by
+    # update_state_after_alloc, ready unset) must wait until ready is set.
+    await run_on(
+        producer.sender_loop,
+        producer.record_send_reqs(send_metadata("p-req-run", "xfer-run", [])),
+    )
+    pair.read({"d-req-run": ("xfer-run", [])})
+    assert await wait_for(
+        lambda: run_on(producer.sender_loop, has_read_done(producer, "xfer-run"))
+    )
+    assert await fetch_sent(producer) == set()
+    assert "xfer-run" in producer.reqs_need_send
+    await run_on(
+        producer.sender_loop,
+        producer.record_send_reqs(send_metadata("p-req-run", "xfer-run", [[2]])),
+    )
+    assert await wait_for(lambda: fetch_sent(producer)) == {"p-req-run"}
+    assert "xfer-run" not in producer.reqs_need_send
 
 
 @pytest.mark.parametrize("pair", [1], indirect=True)
@@ -847,7 +890,7 @@ async def test_cancelled_read_reports_only_after_the_engine_returns(
         producer = pair.producer
         decoder = pair.decoder
         gate = threading.Event()
-        decoder.transfer_backend.engine.read_gates = [gate]
+        pair.engine.read_gates = [gate]
         producer_kv = pair.producer_kvs[0]
         producer_kv[4].fill_(5)
         register_ready_transfer(producer, "xfer-cancel", "p-req-cancel", [[4]])
@@ -860,6 +903,7 @@ async def test_cancelled_read_reports_only_after_the_engine_returns(
                 bootstrap_server.port,
             )
         }
+        metas["d-req-cancel"].pull_tasks_count = 1
         worker_addr = make_zmq_path(
             "tcp", producer.hostname, producer.side_channel_port
         )
@@ -868,7 +912,7 @@ async def test_cancelled_read_reports_only_after_the_engine_returns(
             task = asyncio.create_task(
                 decoder.receive_kv_from_single_worker(worker_addr, metas)
             )
-            await wait_read_start(decoder.transfer_backend.engine, 0)
+            await wait_read_start(pair.engine, 0)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -985,3 +1029,70 @@ async def test_finish_without_resolving_a_request_fails_it(pair):
 
     assert await wait_for(lambda: fetch_recved(decoder)) == {"d-req-missing"}
     assert decoder.get_block_ids_with_load_errors() == {10}
+
+
+@pytest.mark.asyncio
+async def test_expired_and_aborted_transfers_forget_leases(pair):
+    """Expired, aborted, and stale-placeholder transfers release ReadLeases."""
+    producer = pair.producer
+    reader = ("d-engine", 0, 0)
+
+    async def setup_and_expire() -> tuple[set[str], set[str]]:
+        now = time.perf_counter()
+        exp = register_ready_transfer(producer, "xfer-exp", "p-req-exp", [[2]])
+        exp.expire_time = now - 10.0
+        producer._leases.hand_out("xfer-exp", reader, now=now - 10.0)
+
+        aborted = register_ready_transfer(
+            producer, "xfer-abort", "p-req-abort", [], ready=False
+        )
+        aborted.need_send = 2
+        producer._leases.report("xfer-abort", reader)
+
+        producer.reqs_need_send["xfer-orphan"] = SendBlockMeta(
+            p_req_id="",
+            transfer_id="xfer-orphan",
+            local_block_ids=[],
+            ready=asyncio.Event(),
+            expire_time=now - 10.0,
+        )
+        producer._leases.report("xfer-orphan", reader)
+
+        abort_md = MooncakeConnectorMetadata()
+        abort_md.reqs_not_processed = {"xfer-abort"}
+        await producer.record_send_reqs(abort_md)
+        producer._expire_sends()
+        sent, _ = producer.get_finished()
+        return sent or set(), set(producer._leases)
+
+    sent, remaining_leases = await run_on(producer.sender_loop, setup_and_expire())
+    assert sent == {"p-req-exp"}
+    assert remaining_leases == set()
+    assert not producer.reqs_need_send
+
+
+@pytest.mark.parametrize("pair", [30], indirect=True)
+@pytest.mark.asyncio
+async def test_decoder_renews_against_prefiller_lease_timeout(pair):
+    """Decoder negotiates P's short lease timeout even when D leaves it unset."""
+    producer = pair.producer
+    decoder = pair.decoder
+    producer._kv_lease_duration = 0.4
+    decoder._kv_lease_duration = None
+    pair.producer_kvs[0][2].fill_(11)
+    gate = threading.Event()
+    pair.engine.read_gates = [gate]
+
+    send_meta = pair.ready("xfer-short-lease", "p-req-short-lease", [[2]])
+    send_meta.expire_time = time.perf_counter() + 0.4
+    pair.read({"d-req-short-lease": ("xfer-short-lease", [[10]])})
+    await wait_read_start(pair.engine, 0)
+
+    await asyncio.sleep(0.75)
+    assert "p-req-short-lease" not in await fetch_sent(producer)
+    assert "xfer-short-lease" in producer.reqs_need_send
+
+    gate.set()
+    assert await wait_for(lambda: fetch_recved(decoder)) == {"d-req-short-lease"}
+    assert pair.decoder_kv[10].tolist() == [11] * pair.decoder_block_bytes
+    assert await wait_for(lambda: fetch_sent(producer)) == {"p-req-short-lease"}

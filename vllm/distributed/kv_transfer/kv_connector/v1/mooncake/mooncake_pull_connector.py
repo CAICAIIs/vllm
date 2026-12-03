@@ -10,11 +10,12 @@ envelope.
 import asyncio
 import contextlib
 import time
+from collections import OrderedDict
 from collections.abc import Collection, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 import msgspec
 import numpy as np
@@ -26,6 +27,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+    _MAX_PEER_LAYOUTS,
     _PULL_HEARTBEAT_IVL_MS,
     _PULL_HEARTBEAT_TIMEOUT_MS,
     MooncakeBaseConnector,
@@ -42,6 +44,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     TransferRequest,
     _compute_sender_transfer_plan,
     _lost_peer_monitor,
+    _pp_mismatch_hides_packed_layers,
     _recv_unless_lost,
     _validate_asymmetric_region_lengths,
     plan_transfer_descriptors,
@@ -58,9 +61,15 @@ from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_socket
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
+
+# Bounded linger on clean socket teardown so queued MooncakePullDone frames
+# flush to the prefiller before libzmq drops the socket.
+_DONE_LINGER_MS: Final[int] = 1000
 
 
 class MooncakePullRequest(
@@ -122,6 +131,7 @@ class _PeerLayout(NamedTuple):
     """One prefiller's validated layout, reusable across waves and batches."""
 
     layout_id: int
+    local_layout_id: int
     consumer_regions: list[TransferRegion]
     producer_regions: list[TransferRegion]
 
@@ -192,7 +202,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self._local_regions_cache: tuple[list[TransferRegion], str | None] | None = None
 
         # Decoder side: peer worker address -> the layout it reported once.
-        self._peer_layouts: dict[str, _PeerLayout] = {}
+        self._peer_layouts: OrderedDict[str, _PeerLayout] = OrderedDict()
 
         if self.is_kv_producer:
             return
@@ -205,10 +215,22 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             initializer=self._bind_sender_thread_device,
         )
 
+    def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]) -> None:
+        """Drop cached peer layouts whose consumer pointers belong to old caches."""
+        self._peer_layouts.clear()
+        self._local_regions_layout_id = -1
+        self._local_regions_cache = None
+        super().register_kv_caches(kv_caches)
+
     def shutdown(self):
+        if not self.is_kv_producer:
+            # Stop the receiver loop before tearing down the reader pool and
+            # transfer backend so no new reads are submitted and in-flight
+            # reads finish while registered memory and the engine are alive.
+            self._stop_loop(self.receiver_loop, self._mooncake_receiver_t)
         reader_executor = getattr(self, "_reader_executor", None)
         if reader_executor is not None:
-            reader_executor.shutdown(wait=False)
+            reader_executor.shutdown(wait=True)
         super().shutdown()
 
     ############################################################
@@ -231,9 +253,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         send_meta.need_send = expected
 
     def _complete_transfer_if_read_by_all(self, send_meta: SendBlockMeta) -> None:
-        if not send_meta.p_req_id:
-            # The prefiller's own scheduler has not registered this transfer
-            # yet; `record_send_reqs` completes it once it does.
+        if not send_meta.p_req_id or not send_meta.ready.is_set():
+            # The prefiller has not finished this request and pinned its blocks
+            # yet; `record_send_reqs` completes it once `ready` is set.
             return
         if not send_meta.need_send:
             return
@@ -251,13 +273,23 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self._leases.report(send_meta.transfer_id, readers_key)
         self._complete_transfer_if_read_by_all(send_meta)
 
-    async def fetch_finished_sending_reqs(self) -> set[ReqId]:
-        """Report released transfers and forget leases that ended with them."""
-        finished = await super().fetch_finished_sending_reqs()
-        for transfer_id in self._leases:
-            if transfer_id not in self.reqs_need_send:
-                self._leases.forget(transfer_id)
-        return finished
+    def _on_transfer_dropped(self, transfer_id: TransferId) -> None:
+        self._leases.forget(transfer_id)
+
+    def _expire_sends(self) -> None:
+        super()._expire_sends()
+        now = time.perf_counter()
+        stale_placeholders = [
+            transfer_id
+            for transfer_id, send_meta in self.reqs_need_send.items()
+            if not send_meta.p_req_id
+            and send_meta.expire_time < now
+            and self._send_idle(transfer_id)
+        ]
+        for transfer_id in stale_placeholders:
+            self.reqs_need_send[transfer_id].aborted.set()
+            del self.reqs_need_send[transfer_id]
+            self._on_transfer_dropped(transfer_id)
 
     def _read_lease_timeout(self) -> float:
         return self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
@@ -344,6 +376,19 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
     ) -> None:
         readers_key: ReaderKey = (request.engine_id, request.tp_rank, request.pp_rank)
 
+        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(request.tp_size)
+        if request.tp_rank not in remote_tp_ranks:
+            msg = (
+                f"This D tp_rank {request.tp_rank} is not paired with P tp_rank "
+                f"{self.tp_rank}; expected one of {remote_tp_ranks}."
+            )
+            logger.error(msg)
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.ERROR, err_msg=msg
+            )
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            return
+
         # Handing out block ids lets the reader slice this worker's cache by KV
         # head, so the reader's TP degree has to be a layout this cache can
         # serve. Only this side holds the registered layer specs the check
@@ -367,50 +412,71 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         err_reqs: list[ReqId] = []
         err_msg: str | None = None
         waiters: dict[asyncio.Task, tuple[ReqId, SendBlockMeta]] = {}
+        lease_timeout = self._read_lease_timeout()
 
-        for d_req_id, (transfer_id, needs_data) in request.reqs.items():
-            send_meta = self.reqs_need_send.get(transfer_id)
-            if send_meta is None:
-                if transfer_id in self._expired_transfer_ids:
-                    # The prefiller freed these blocks already; waiting for
-                    # them would only end at the ready timeout.
-                    logger.warning(
-                        "Request %s was pulled after its KV expired on P side.",
-                        d_req_id,
-                    )
-                    err_reqs.append(d_req_id)
-                    if err_msg is None:
-                        err_msg = (
-                            "The prefiller released this request before handing "
-                            "out its blocks."
-                        )
-                    continue
-                # This reader may pair with the prefiller rank before its
-                # scheduler registered the request; hold it until the blocks
-                # show up.
-                send_meta = SendBlockMeta(
-                    p_req_id="",
-                    transfer_id=transfer_id,
-                    local_block_ids=[],
-                    ready=asyncio.Event(),
-                )
-                self.reqs_need_send[transfer_id] = send_meta
-            self._resolve_expected_readers(send_meta, request.tp_size, request.pp_size)
-
-            if not needs_data:
-                # A reader with a full local prefix hit only needs the
-                # prefiller to release the request, which happens as soon as
-                # it is done.
-                resolved[d_req_id] = (transfer_id, [])
-                self._mark_reader_done(send_meta, readers_key)
-                continue
-            waiters[asyncio.create_task(self._wait_for_blocks(d_req_id, send_meta))] = (
-                d_req_id,
-                send_meta,
-            )
-
-        include_regions = request.want_regions
         try:
+            for d_req_id, (transfer_id, needs_data) in request.reqs.items():
+                send_meta = self.reqs_need_send.get(transfer_id)
+                if send_meta is None:
+                    if transfer_id in self._expired_transfer_ids:
+                        # The prefiller freed these blocks already; waiting for
+                        # them would only end at the ready timeout.
+                        logger.warning(
+                            "Request %s was pulled after its KV expired on P side.",
+                            d_req_id,
+                        )
+                        err_reqs.append(d_req_id)
+                        if err_msg is None:
+                            err_msg = (
+                                "The prefiller released this request before handing "
+                                "out its blocks."
+                            )
+                        continue
+                    # This reader may pair with the prefiller rank before its
+                    # scheduler registered the request; hold it until the blocks
+                    # show up, bounded by the abort timeout in case P never
+                    # schedules it.
+                    send_meta = SendBlockMeta(
+                        p_req_id="",
+                        transfer_id=transfer_id,
+                        local_block_ids=[],
+                        ready=asyncio.Event(),
+                        expire_time=(
+                            time.perf_counter()
+                            + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+                        ),
+                    )
+                    self.reqs_need_send[transfer_id] = send_meta
+                self._resolve_expected_readers(
+                    send_meta, request.tp_size, request.pp_size
+                )
+
+                if not needs_data:
+                    # A reader with a full local prefix hit only needs the
+                    # prefiller to release the request, which happens as soon as
+                    # it is done.
+                    resolved[d_req_id] = (transfer_id, [])
+                    self._mark_reader_done(send_meta, readers_key)
+                    continue
+                if send_meta.ready.is_set() and not send_meta.aborted.is_set():
+                    if not self._leases.hand_out(send_meta.transfer_id, readers_key):
+                        err_reqs.append(d_req_id)
+                        if err_msg is None:
+                            err_msg = "This reader already reported the transfer."
+                        continue
+                    resolved[d_req_id] = (
+                        send_meta.transfer_id,
+                        send_meta.local_block_ids,
+                    )
+                    continue
+                waiters[
+                    asyncio.create_task(self._wait_for_blocks(d_req_id, send_meta))
+                ] = (
+                    d_req_id,
+                    send_meta,
+                )
+
+            include_regions = request.want_regions
             while True:
                 status = (
                     MooncakeXferResponseStatus.FINISH
@@ -420,6 +486,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 response = MooncakeXferResponse(
                     status=status,
                     layout_id=self._kv_layout_id,
+                    read_lease_timeout=lease_timeout,
                     metadata=self._build_xfer_metadata(
                         resolved, include_regions=include_regions
                     ),
@@ -537,6 +604,12 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         for pull_meta in pull_metas.values():
             self._finish_reader_task(pull_meta)
 
+    def _cache_peer_layout(self, worker_addr: str, layout: _PeerLayout) -> None:
+        self._peer_layouts[worker_addr] = layout
+        self._peer_layouts.move_to_end(worker_addr)
+        while len(self._peer_layouts) > _MAX_PEER_LAYOUTS:
+            self._peer_layouts.popitem(last=False)
+
     async def _read_from_peer(
         self,
         worker_addr: str,
@@ -548,6 +621,14 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             for req_id, pull_meta in pull_metas.items()
         }
         settled_reqs = {req_id for req_id, needs in needs_data.items() if not needs}
+        completed_reqs = set(settled_reqs)
+        pinned_layout = self._peer_layouts.get(worker_addr)
+        if pinned_layout is not None:
+            if pinned_layout.local_layout_id != self._kv_layout_id:
+                self._peer_layouts.pop(worker_addr, None)
+                pinned_layout = None
+            else:
+                self._peer_layouts.move_to_end(worker_addr)
         request = MooncakePullRequest(
             engine_id=self.engine_id,
             tp_rank=self.tp_rank,
@@ -558,7 +639,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 req_id: (pull_meta.transfer_id, needs_data[req_id])
                 for req_id, pull_meta in pull_metas.items()
             },
-            want_regions=worker_addr not in self._peer_layouts,
+            want_regions=pinned_layout is None,
         )
         logger.debug(
             "Reading kv_caches for %s from producer worker %s", req_ids, worker_addr
@@ -570,6 +651,8 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         read_over = asyncio.Event()
         lease_task: asyncio.Task | None = None
         reader: asyncio.Task | None = None
+        peer_lease_timeout: float | None = None
+        peer_lost = False
 
         try:
             with (
@@ -591,16 +674,24 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 )
                 await sock.send(self._encoder.encode(request))
                 reader = asyncio.create_task(
-                    self._read_pending(sock, queue, pull_metas, active, done_sent)
+                    self._read_pending(
+                        sock, queue, pull_metas, active, done_sent, completed_reqs
+                    )
                 )
                 try:
                     while True:
                         ret_msg = await _recv_unless_lost(sock, monitor)
                         if ret_msg is None:
+                            peer_lost = True
                             raise _PeerLostError(
                                 f"lost connection to prefill worker {worker_addr}"
                             )
                         response = self._xfer_resp_decoder.decode(ret_msg)
+                        if (
+                            response.read_lease_timeout is not None
+                            and response.read_lease_timeout > 0
+                        ):
+                            peer_lease_timeout = response.read_lease_timeout
                         if response.status == MooncakeXferResponseStatus.ERROR:
                             await self._abandon_batch(
                                 sock,
@@ -608,11 +699,16 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                                 needs_data,
                                 active,
                                 done_sent,
+                                completed_reqs,
                                 response.err_msg or "transfer error",
                             )
                             return
-                        wave, layout_err = self._prepare_wave(
-                            worker_addr, response, pull_metas, needs_data
+                        wave, pinned_layout, layout_err = self._prepare_wave(
+                            worker_addr,
+                            response,
+                            pull_metas,
+                            needs_data,
+                            pinned_layout,
                         )
                         if layout_err is not None:
                             await self._abandon_batch(
@@ -621,6 +717,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                                 needs_data,
                                 active,
                                 done_sent,
+                                completed_reqs,
                                 layout_err,
                             )
                             return
@@ -635,9 +732,17 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                             settled_reqs.update(response.metadata.req_blocks)
                         if wave is not None:
                             if lease_task is None:
+                                lease_timeout = (
+                                    peer_lease_timeout
+                                    if peer_lease_timeout is not None
+                                    else self._read_lease_timeout()
+                                )
                                 lease_task = asyncio.create_task(
                                     self._hold_read_lease(
-                                        worker_addr, active, read_over
+                                        worker_addr,
+                                        active,
+                                        read_over,
+                                        lease_timeout,
                                     )
                                 )
                                 lease_task.add_done_callback(_consume_task_result)
@@ -652,25 +757,43 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                                     "prefiller finished without resolving request",
                                 )
                             break
+                except Exception as e:
+                    if not isinstance(e, _PeerLostError | zmq.ContextTerminated):
+                        # Release any handed-out transfers that never reached
+                        # `_read_pending` before closing the socket.
+                        unreported = [
+                            pull_meta.transfer_id
+                            for req_id, pull_meta in pull_metas.items()
+                            if needs_data.get(req_id, False)
+                            and pull_meta.transfer_id not in active
+                        ]
+                        with contextlib.suppress(Exception):
+                            await self._report_done(sock, unreported, done_sent)
+                    raise
                 finally:
                     await queue.put(None)
                     if reader is not None:
                         await reader
+                    if not peer_lost and done_sent:
+                        with contextlib.suppress(zmq.ZMQError):
+                            sock.setsockopt(zmq.LINGER, _DONE_LINGER_MS)
         except _PeerLostError as e:
             self._peer_layouts.pop(worker_addr, None)
             self._forget_peer_agents(worker_addr)
-            self._fail_requests(pull_metas, req_ids, str(e))
+            self._fail_requests(pull_metas, req_ids - completed_reqs, str(e))
         except msgspec.DecodeError as e:
             self._fail_requests(
                 pull_metas,
-                req_ids,
+                req_ids - completed_reqs,
                 f"undecodable response from {worker_addr}: {e}. The peer may run "
                 "another Mooncake connector mode than this decoder.",
             )
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
         except Exception as e:
-            self._fail_requests(pull_metas, req_ids, f"pull failed: {e}")
+            self._fail_requests(
+                pull_metas, req_ids - completed_reqs, f"pull failed: {e}"
+            )
         finally:
             read_over.set()
             if lease_task is not None:
@@ -688,37 +811,64 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         response: MooncakeXferResponse,
         pull_metas: dict[ReqId, PullReqMeta],
         needs_data: dict[ReqId, bool],
-    ) -> tuple[_ReadWave | None, str | None]:
+        pinned_layout: _PeerLayout | None = None,
+    ) -> tuple[_ReadWave | None, _PeerLayout | None, str | None]:
         """Validate one response and plan the reads it asks for."""
         meta = response.metadata
         if meta is None:
             return (
                 None,
+                pinned_layout,
                 f"producer worker {worker_addr} answered without its KV layout",
             )
 
-        layout = self._peer_layouts.get(worker_addr)
+        layout = pinned_layout
+        if layout is None:
+            cached = self._peer_layouts.get(worker_addr)
+            if cached is not None and cached.local_layout_id == self._kv_layout_id:
+                layout = cached
         if layout is None:
             if not meta.kv_caches_base_addr:
                 return (
                     None,
-                    f"producer worker {worker_addr} did not send its KV layout, "
-                    "so its blocks cannot be addressed",
+                    None,
+                    (
+                        f"producer worker {worker_addr} did not send its KV layout, "
+                        "so its blocks cannot be addressed"
+                    ),
                 )
             layout_err, consumer_regions, producer_regions = self._prepare_layout(meta)
             if layout_err is not None:
-                return None, layout_err
-            layout = _PeerLayout(meta.layout_id, consumer_regions, producer_regions)
-            self._peer_layouts[worker_addr] = layout
+                return None, None, layout_err
+            layout = _PeerLayout(
+                meta.layout_id,
+                self._kv_layout_id,
+                consumer_regions,
+                producer_regions,
+            )
+            self._cache_peer_layout(worker_addr, layout)
         elif layout.layout_id != meta.layout_id:
             # Drop the stale layout so the recomputed request asks for the new
             # one instead of failing the same way again.
-            self._peer_layouts.pop(worker_addr)
+            self._peer_layouts.pop(worker_addr, None)
             return (
                 None,
-                f"producer worker {worker_addr} changed its KV layout "
-                f"({layout.layout_id} -> {meta.layout_id}); it restarted and "
-                "the KV of this request must be recomputed",
+                None,
+                (
+                    f"producer worker {worker_addr} changed its KV layout "
+                    f"({layout.layout_id} -> {meta.layout_id}); it restarted and "
+                    "the KV of this request must be recomputed"
+                ),
+            )
+        elif layout.local_layout_id != self._kv_layout_id:
+            self._peer_layouts.pop(worker_addr, None)
+            return (
+                None,
+                None,
+                (
+                    f"local KV layout changed while reading from {worker_addr}; "
+                    "the KV of this request must be recomputed"
+                ),
             )
 
         # A full local hit was already reported by the prefiller.
@@ -728,7 +878,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             if needs_data.get(req_id, False)
         }
         if not resolved:
-            return None, None
+            return None, layout, None
         local_ptrs, remote_ptrs, lengths, err_reqs, err_msg = self._plan_reads(
             meta,
             pull_metas,
@@ -748,6 +898,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 err_reqs=err_reqs,
                 err_msg=err_msg,
             ),
+            layout,
             None,
         )
 
@@ -758,6 +909,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         pull_metas: dict[ReqId, PullReqMeta],
         active: set[TransferId],
         done_sent: set[TransferId],
+        completed_reqs: set[ReqId],
     ) -> None:
         """Read each wave in arrival order, then report the transfers."""
         loop = asyncio.get_running_loop()
@@ -772,8 +924,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         wave.err_reqs,
                         wave.err_msg or "read planning failed",
                     )
+                read_err: str | None = None
                 if len(wave.local_ptrs):
-                    ret_value = await loop.run_in_executor(
+                    read_err = await loop.run_in_executor(
                         self._reader_executor,
                         partial(
                             self._read_blocks,
@@ -783,21 +936,26 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                             wave.lengths,
                         ),
                     )
-                    if ret_value != 0:
+                    if read_err is not None:
                         self._fail_requests(
                             pull_metas,
                             list(wave.reqs),
-                            f"Mooncake transfer engine returned {ret_value}",
+                            read_err,
                         )
+                if read_err is None:
+                    err_set = set(wave.err_reqs)
+                    completed_reqs.update(
+                        req_id for req_id in wave.reqs if req_id not in err_set
+                    )
                 await self._report_done(sock, wave.reqs.values(), done_sent)
                 active.difference_update(wave.reqs.values())
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 self._fail_requests(pull_metas, list(wave.reqs), f"read failed: {e}")
-                await self._report_done(sock, wave.reqs.values(), done_sent)
+                with contextlib.suppress(Exception):
+                    await self._report_done(sock, wave.reqs.values(), done_sent)
                 active.difference_update(wave.reqs.values())
-                raise
 
     async def _report_done(
         self,
@@ -827,13 +985,14 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         needs_data: dict[ReqId, bool],
         active: set[TransferId],
         done_sent: set[TransferId],
+        completed_reqs: set[ReqId],
         reason: str,
     ) -> None:
         """Fail this batch locally, then release the blocks the peer holds.
 
         A transfer still being read reports through `_read_pending` instead.
         """
-        self._fail_requests(pull_metas, set(pull_metas), reason)
+        self._fail_requests(pull_metas, set(pull_metas) - completed_reqs, reason)
         transfer_ids = [
             pull_meta.transfer_id
             for req_id, pull_meta in pull_metas.items()
@@ -886,6 +1045,37 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self, meta: MooncakeXferMetadata
     ) -> tuple[str | None, list[TransferRegion], list[TransferRegion]]:
         """Prepare this peer's regions and say why they cannot describe a read."""
+        if (
+            meta.physical_blocks_per_logical < 1
+            or meta.physical_blocks_per_logical
+            != self._physical_blocks_per_logical_kv_block
+        ):
+            return (
+                (
+                    "Mooncake pull requires matching physical_blocks_per_logical "
+                    f"(producer={meta.physical_blocks_per_logical}, "
+                    f"consumer={self._physical_blocks_per_logical_kv_block})."
+                ),
+                [],
+                [],
+            )
+        if _pp_mismatch_hides_packed_layers(
+            self.pp_size,
+            meta.remote_pp_size,
+            local_has_opaque_row=bool(self.opaque_packed_storages),
+            remote_row_offsets=meta.registered_row_offsets,
+            remote_kv_block_lens=meta.kv_block_lens,
+            remote_block_lens=meta.block_lens,
+        ):
+            return (
+                (
+                    "Mooncake non-page-contiguous packed regions keep only the "
+                    "first layer name, so they cannot be aligned across PP sizes "
+                    f"{self.pp_size} and {meta.remote_pp_size}."
+                ),
+                [],
+                [],
+            )
         consumer_regions, producer_regions, prepare_err = (
             self._prepare_transfer_regions(meta, is_pull=True)
         )
@@ -955,13 +1145,14 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         worker_addr: str,
         active_transfers: set[TransferId],
         read_over: asyncio.Event,
+        lease_timeout: float,
     ) -> None:
         """Tell the prefiller the transfers still being read are alive.
 
         The socket opens on the first report, so a read that finishes early
         sends nothing.
         """
-        interval = max(self._read_lease_timeout() / 3, 0.5)
+        interval = min(max(lease_timeout / 3, 0.05), lease_timeout / 2)
         sock: zmq.asyncio.Socket | None = None
         try:
             while not read_over.is_set():
@@ -998,7 +1189,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         local_ptrs: np.ndarray,
         remote_ptrs: np.ndarray,
         lengths: np.ndarray,
-    ) -> int:
+    ) -> str | None:
+        """Execute one RDMA read batch and return why it failed, or None."""
+        num_ranges = len(local_ptrs)
         start_time = time.perf_counter()
         result = self.transfer_backend.transfer_sync_arrays(
             remote_session,
@@ -1007,30 +1200,35 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             remote_ptrs,
             lengths,
         )
-        ret_value = 0 if result.state is TransferState.COMPLETED else -1
         duration = time.perf_counter() - start_time
+        if result.num_ranges != num_ranges:
+            raise RuntimeError(
+                f"The transfer backend returned a result for {result.num_ranges} "
+                f"ranges, expected {num_ranges}."
+            )
         total_bytes = int(lengths.sum())
-        if ret_value == 0:
+        if result.state is TransferState.COMPLETED:
             self.xfer_stats.record_transfer(
                 duration_s=duration,
                 total_bytes=total_bytes,
-                num_descs=len(local_ptrs),
+                num_descs=num_ranges,
             )
             logger.debug(
                 "Reading from %s done, took %s (%d descriptors, %d bytes)",
                 remote_session,
                 duration,
-                len(local_ptrs),
+                num_ranges,
                 total_bytes,
             )
-        else:
-            self.xfer_stats.record_failed_transfer()
-            logger.warning(
-                "Reading from %s failed (ret=%s) after %s (%d descriptors, %d bytes)",
-                remote_session,
-                ret_value,
-                duration,
-                len(local_ptrs),
-                total_bytes,
-            )
-        return ret_value
+            return None
+        self.xfer_stats.record_failed_transfer()
+        err_msg = result.error or f"Mooncake transfer engine state {result.state}"
+        logger.warning(
+            "Reading from %s failed (%s) after %s (%d descriptors, %d bytes)",
+            remote_session,
+            err_msg,
+            duration,
+            num_ranges,
+            total_bytes,
+        )
+        return err_msg

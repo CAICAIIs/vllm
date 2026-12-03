@@ -87,7 +87,7 @@ class ReadLeases:
         quiet = [reader for reader, seen in readers.items() if now - seen > timeout]
         for reader in quiet:
             logger.warning(
-                "Reader %s did not report the read of %s within %d seconds; "
+                "Reader %s did not report the read of %s within %g seconds; "
                 "releasing its blocks.",
                 reader,
                 transfer_id,

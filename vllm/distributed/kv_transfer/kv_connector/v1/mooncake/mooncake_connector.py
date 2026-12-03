@@ -864,15 +864,24 @@ def plan_transfer_descriptors(
             pair = runs.get(group_key)
             if pair is None:
                 if groups_match:
+                    shared_group_ids = (
+                        src_region.shared_group_ids or dst_region.shared_group_ids
+                    )
+                    if (
+                        src_region.group_index == _SHARED_REGION_GROUP_ID
+                        and not shared_group_ids
+                    ):
+                        error = "Shared packed region is missing its group ids"
+                        break
                     src_ids = _block_ids_for_region(
                         src_groups,
                         src_region.group_index,
-                        src_region.shared_group_ids,
+                        shared_group_ids,
                     )
                     dst_ids = _block_ids_for_region(
                         dst_groups,
                         dst_region.group_index,
-                        src_region.shared_group_ids,
+                        shared_group_ids,
                     )
                 else:
                     src_ids, dst_ids, error = _region_mapped_pair(
@@ -1005,6 +1014,9 @@ class MooncakeXferResponse(
     # The pull's layout_id once P holds that layout. D omits the layout only
     # after seeing it, so a P that predates this field always gets it.
     layout_id: int = 0
+    # Pull mode: the prefiller's read-lease timeout in seconds, so the decoder
+    # renews before the prefiller expires its blocks even if configs differ.
+    read_lease_timeout: float | None = None
 
 
 class MooncakeLeaseHeartbeat(
@@ -1999,11 +2011,18 @@ class MooncakeConnectorWorker:
     @staticmethod
     def _stop_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
         """Cancel a background loop's tasks before stopping its thread."""
+        if loop.is_closed():
+            return
         if loop.is_running():
-            asyncio.run_coroutine_threadsafe(_cancel_loop_tasks(), loop).result()
+            with contextlib.suppress(TimeoutError, RuntimeError):
+                asyncio.run_coroutine_threadsafe(_cancel_loop_tasks(), loop).result(
+                    timeout=5.0
+                )
+        with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(loop.stop)
-        thread.join()
-        if not loop.is_closed():
+        if thread.is_alive():
+            thread.join(timeout=5.0)
+        if not thread.is_alive() and not loop.is_closed():
             loop.close()
 
     async def register_worker_with_bootstrap(self):
@@ -2504,6 +2523,7 @@ class MooncakeConnectorWorker:
             self.pp_size != 1
             or meta.remote_pp_size != 1
             or self._physical_blocks_per_logical_kv_block != 1
+            or meta.physical_blocks_per_logical != 1
             or not self.use_mla
         ):
             return "Region-mapped imports require PP1 and unsplit MLA pages"
@@ -2893,6 +2913,7 @@ class MooncakeConnectorWorker:
         for transfer_id in expired_transfer_id:
             self.reqs_need_send[transfer_id].aborted.set()
             del self.reqs_need_send[transfer_id]
+            self._on_transfer_dropped(transfer_id)
             self._expired_transfer_ids[transfer_id] = now
         # A pull later than this falls back to the ready-wait timeout.
         horizon = now - envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
@@ -2901,6 +2922,9 @@ class MooncakeConnectorWorker:
             if expired_at >= horizon:
                 break
             del self._expired_transfer_ids[transfer_id]
+
+    def _on_transfer_dropped(self, transfer_id: TransferId) -> None:
+        """Hook called when a transfer leaves `reqs_need_send` without completing."""
 
     def _send_idle(self, transfer_id: TransferId) -> bool:
         """Whether a transfer's blocks are free to be released."""
@@ -3342,18 +3366,23 @@ class MooncakeConnectorWorker:
                 # but not reach request_finished() yet
                 # This may be already created by send_kv_to_decode()
                 # when D is sending MooncakeXferMetadata.
-                if transfer_id not in self.reqs_need_send:
+                existing = self.reqs_need_send.get(transfer_id)
+                if existing is None:
                     self.reqs_need_send[transfer_id] = SendBlockMeta(
                         p_req_id=p_req_id,
                         transfer_id=transfer_id,
                         local_block_ids=[],
                         ready=asyncio.Event(),
                     )
+                elif not existing.p_req_id:
+                    existing.p_req_id = p_req_id
+                    existing.expire_time = float("inf")
         for transfer_id in metadata.reqs_not_processed:
             aborted_meta = self.reqs_need_send.pop(transfer_id, None)
             if aborted_meta is not None:
                 assert not aborted_meta.ready.is_set()
                 aborted_meta.aborted.set()
+            self._on_transfer_dropped(transfer_id)
             # A pull that arrives after the abort must fail at once instead of
             # creating a placeholder that waits for blocks that never come.
             expired = getattr(self, "_expired_transfer_ids", None)
@@ -3521,11 +3550,24 @@ class MooncakeConnectorWorker:
             return finish([], [], head_err)
         # Hetero TP indexes kv_block_len as one head-sharded payload. A merged
         # multi-layer span would land that offset on the wrong layer.
-        # Replicated KV keeps that offset at 0. MLA is replicated in practice;
-        # gating on use_mla alone would promote and then fail the length check
-        # for a non-replicated MLA rank with tp_ratio != 1.
+        # Coalesce only when head sharding matches on both sides (or for
+        # MLA/Mamba, when tp_ratio == 1 or the producer cache is replicated).
         tp_ratio = _get_tp_ratio(self.tp_size, meta.remote_tp_size)
-        if groups_match and (tp_ratio == 1 or producer_replicated):
+        transfer_topo = getattr(self, "transfer_topo", None)
+        total_num_kv_heads = (
+            None
+            if self.use_mla
+            or self.kv_cache_config.has_mamba_layers
+            or transfer_topo is None
+            else transfer_topo.total_num_kv_heads
+        )
+        can_coalesce = (
+            min(self.tp_size, total_num_kv_heads)
+            == min(meta.remote_tp_size, total_num_kv_heads)
+            if total_num_kv_heads is not None
+            else (tp_ratio == 1 or producer_replicated)
+        )
+        if groups_match and can_coalesce:
             covered_both_sides = len(local_regions) == len(pre_align_local) and len(
                 remote_regions
             ) == len(pre_align_remote)
