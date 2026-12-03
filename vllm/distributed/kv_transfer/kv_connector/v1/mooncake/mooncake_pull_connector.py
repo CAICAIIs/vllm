@@ -412,7 +412,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         err_reqs: list[ReqId] = []
         err_msg: str | None = None
         waiters: dict[asyncio.Task, tuple[ReqId, SendBlockMeta]] = {}
-        lease_timeout = self._read_lease_timeout()
 
         try:
             for d_req_id, (transfer_id, needs_data) in request.reqs.items():
@@ -486,7 +485,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 response = MooncakeXferResponse(
                     status=status,
                     layout_id=self._kv_layout_id,
-                    read_lease_timeout=lease_timeout,
                     metadata=self._build_xfer_metadata(
                         resolved, include_regions=include_regions
                     ),
@@ -651,7 +649,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         read_over = asyncio.Event()
         lease_task: asyncio.Task | None = None
         reader: asyncio.Task | None = None
-        peer_lease_timeout: float | None = None
         peer_lost = False
 
         try:
@@ -687,11 +684,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                                 f"lost connection to prefill worker {worker_addr}"
                             )
                         response = self._xfer_resp_decoder.decode(ret_msg)
-                        if (
-                            response.read_lease_timeout is not None
-                            and response.read_lease_timeout > 0
-                        ):
-                            peer_lease_timeout = response.read_lease_timeout
                         if response.status == MooncakeXferResponseStatus.ERROR:
                             await self._abandon_batch(
                                 sock,
@@ -732,17 +724,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                             settled_reqs.update(response.metadata.req_blocks)
                         if wave is not None:
                             if lease_task is None:
-                                lease_timeout = (
-                                    peer_lease_timeout
-                                    if peer_lease_timeout is not None
-                                    else self._read_lease_timeout()
-                                )
                                 lease_task = asyncio.create_task(
                                     self._hold_read_lease(
-                                        worker_addr,
-                                        active,
-                                        read_over,
-                                        lease_timeout,
+                                        worker_addr, active, read_over
                                     )
                                 )
                                 lease_task.add_done_callback(_consume_task_result)
@@ -1145,13 +1129,13 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         worker_addr: str,
         active_transfers: set[TransferId],
         read_over: asyncio.Event,
-        lease_timeout: float,
     ) -> None:
         """Tell the prefiller the transfers still being read are alive.
 
         The socket opens on the first report, so a read that finishes early
         sends nothing.
         """
+        lease_timeout = self._read_lease_timeout()
         interval = min(max(lease_timeout / 3, 0.05), lease_timeout / 2)
         sock: zmq.asyncio.Socket | None = None
         try:

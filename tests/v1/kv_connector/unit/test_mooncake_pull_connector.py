@@ -1069,30 +1069,3 @@ async def test_expired_and_aborted_transfers_forget_leases(pair):
     assert sent == {"p-req-exp"}
     assert remaining_leases == set()
     assert not producer.reqs_need_send
-
-
-@pytest.mark.parametrize("pair", [30], indirect=True)
-@pytest.mark.asyncio
-async def test_decoder_renews_against_prefiller_lease_timeout(pair):
-    """Decoder negotiates P's short lease timeout even when D leaves it unset."""
-    producer = pair.producer
-    decoder = pair.decoder
-    producer._kv_lease_duration = 0.4
-    decoder._kv_lease_duration = None
-    pair.producer_kvs[0][2].fill_(11)
-    gate = threading.Event()
-    pair.engine.read_gates = [gate]
-
-    send_meta = pair.ready("xfer-short-lease", "p-req-short-lease", [[2]])
-    send_meta.expire_time = time.perf_counter() + 0.4
-    pair.read({"d-req-short-lease": ("xfer-short-lease", [[10]])})
-    await wait_read_start(pair.engine, 0)
-
-    await asyncio.sleep(0.75)
-    assert "p-req-short-lease" not in await fetch_sent(producer)
-    assert "xfer-short-lease" in producer.reqs_need_send
-
-    gate.set()
-    assert await wait_for(lambda: fetch_recved(decoder)) == {"d-req-short-lease"}
-    assert pair.decoder_kv[10].tolist() == [11] * pair.decoder_block_bytes
-    assert await wait_for(lambda: fetch_sent(producer)) == {"p-req-short-lease"}

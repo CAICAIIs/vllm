@@ -1014,9 +1014,6 @@ class MooncakeXferResponse(
     # The pull's layout_id once P holds that layout. D omits the layout only
     # after seeing it, so a P that predates this field always gets it.
     layout_id: int = 0
-    # Pull mode: the prefiller's read-lease timeout in seconds, so the decoder
-    # renews before the prefiller expires its blocks even if configs differ.
-    read_lease_timeout: float | None = None
 
 
 class MooncakeLeaseHeartbeat(
