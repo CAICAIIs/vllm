@@ -831,7 +831,11 @@ class MooncakeRD2HScheduler:
             self._pending_failed_loads.clear()
         with self.manager.lock:
             self.manager.on_schedule_end(
-                ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                ScheduleEndContext(
+                    new_req_ids=(),
+                    preempted_req_ids=(),
+                    live_plan_req_ids=(),
+                )
             )
 
     def has_pending_push_work(self) -> bool:
